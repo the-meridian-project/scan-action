@@ -1,65 +1,81 @@
-# Meridian scan runner (M-60)
+# Meridian Code Scan
 
-The **customer-side** half of brownfield code-scan reconciliation. It runs in the
-customer's CI (a GitHub Action), crawls their checkout, and posts back a
-**ref-only** verdict artifact — which imported tasks look done, in progress, or
-contradicted. The Meridian app *ingests* that artifact (`/api/scan/ingest`) into
-gated status proposals for the migration review.
+**Find out what's actually built.** When you bring an in-flight project into
+[Meridian](https://meridian.dev), nobody remembers what's really done versus what
+a tracker *claims* is done. This action scans your repository — in your own CI —
+and reconciles it against your imported tasks: which are done, which are still in
+progress, and which are **contradicted** (marked done but reverted, or quietly
+shipping while still in the backlog).
 
-> ⚠️ **Standalone.** Everything here runs *outside* the Next app. Modules in this
-> directory must **never** import Next / `server-only` code — only plain-data
-> types from `src/lib` (which carry no server deps). That boundary is what lets
-> the same code run in a customer's runner.
+Findings land in your project's **Migration review** in Meridian. Nothing changes
+until you accept it.
 
-## Architecture (two seams keep it swappable)
+## Your code stays yours
 
+- The scan runs **entirely in your GitHub Actions runner** — your repository is
+  crawled locally and never uploaded.
+- It sends back **references only** — file paths and line numbers, test names,
+  commit SHAs. Never your source.
+- Only the specific lines a scan *reads* reach the model (to reason about them),
+  passed through transiently and **never stored**. No AI keys to manage — Meridian
+  handles the model and the budget.
+- The scan token is **project-scoped, revocable, and budget-limited**. Revoke it
+  anytime.
+
+## Usage
+
+```yaml
+# .github/workflows/meridian-scan.yml
+name: Meridian scan
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: '0 6 * * 1' # weekly re-scan → drift detection
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history gives the scan better signals
+
+      - uses: the-meridian-project/scan-action@v1
+        with:
+          meridian-url: https://app.meridian.dev
+          scan-token: ${{ secrets.MERIDIAN_SCAN_TOKEN }}
 ```
-context ──▶ repo-map ──▶ clusters ──▶  lanes  ──▶ artifact ──▶ ingest
-(what to     (T-156 deterministic +    (T-157 agentic     (ref-only)
- reconcile)   Opus cluster pass)        evidence lanes)
-```
 
-- **`RepoTools` (the eyes)** — `repo-tools.ts` interface; `local-repo-tools.ts`
-  is the MVP (fs + git, path-safe, denylist-aware, skips vendored dirs). A
-  security-strict customer could implement it remotely; the lanes never change.
-- **`ScanModelClient` (the brain)** — `model-client.ts`. Default `proxyModelClient`
-  POSTs to Meridian's `/api/scan/model` with the scan token, so the customer needs
-  **no Anthropic key** and Meridian enforces the token budget (402 → the lane
-  degrades, contradictions first). BYO-key is a preserved escape hatch (same lane
-  code, a direct-Anthropic client).
-- **`runLane`** (`lane.ts`) — the model investigates via RepoTools, then emits one
-  `propose_status` per task. Evidence is **ref-only by construction**
-  (`normalizeStatusPayload` scrubs any stray snippet **before it leaves the CI**).
-- **`runScan`** (`run.ts`) — map → clusters → bounded-concurrency lanes → artifact.
+## Setup
 
-## What crosses the boundary
+1. In Meridian, open your project → **Settings → Code scan tokens** → **Generate token**.
+2. Add it to your repo as a secret named **`MERIDIAN_SCAN_TOKEN`**
+   (*Settings → Secrets and variables → Actions*).
+3. Add the workflow above and run it — manually first, then let the schedule keep
+   it honest.
+4. Open **Migration review** in Meridian to accept the findings.
 
-The **whole repo never leaves the customer's runner.** Only the specific lines a
-lane *reads* transit Meridian's proxy (in a prompt, never persisted; scrubbed from
-logs), and the returned artifact is refs + verdicts only. "Code never leaves your
-perimeter" is the BYO-key claim; the proxy claim is "only the lines a lane reads
-reach the model, never stored."
+## Inputs
 
-## Build & publish
+| Input          | Required | Description                                                              |
+| -------------- | -------- | ------------------------------------------------------------------------ |
+| `meridian-url` | yes      | Your Meridian instance URL (e.g. `https://app.meridian.dev`).            |
+| `scan-token`   | yes      | A project scan token from **Settings → Code scan tokens**. Store it as a secret. |
 
-The runner has **no runtime dependencies** beyond Node built-ins + `fetch` (the
-Anthropic SDK is types-only, erased at build). To ship:
+## Re-running = drift detection
 
-1. **Build:** `npm run build:scan` → `dist/scan-action/scan.js` (+ a sibling
-   `package.json` pinning it CommonJS). The script guards the standalone boundary
-   at build time — it fails if the bundle pulls in Next / `server-only` / the SDK,
-   or if it doesn't run. CI runs the same guard on every PR (`scan-bundle` job).
-2. **Release:** the `Release scan action` workflow (manual, takes a version)
-   bundles + stages `action.yml` + `dist/scan.js` and uploads the artifact.
-3. **Publish:** commit that artifact to its own action repo
-   (`the-meridian-project/scan-action`), `git tag v1.0.0` + a moving `v1`.
-4. Customers add `example-workflow.yml` and a `MERIDIAN_SCAN_TOKEN` secret
-   (minted in project **Settings → Code scan tokens**).
+Leaving the `schedule:` on turns each run into a continuous honesty check:
+*"3 tasks you marked done have regressed; 2 backlog tasks are shipping."* Re-runs
+are idempotent and only surface what changed.
 
-## Status
+## What lands in Meridian
 
-Built + unit-tested against fakes/fixtures (lanes, artifact, local-fs tools,
-repo-map, clusters, full `runScan`). **Not yet exercised end-to-end** against a
-live deploy + real Action run — that's the remaining integration step (needs a
-Meridian deploy + a customer repo). `cli.ts`, `action.yml`, and the bundling are
-the scaffold for it.
+Each finding is a **status verdict** with ref-only evidence, waiting in your
+Migration review — contradictions pinned, high-confidence confirmations
+bulk-acceptable. You stay in control: a verdict only moves a task's status once
+you accept it, and a real merged pull request always outranks a scan.
+
+---
+
+Built and maintained by the Meridian team. Questions or issues → open one on this
+repo, or see the [Meridian docs](https://meridian.dev/docs).
