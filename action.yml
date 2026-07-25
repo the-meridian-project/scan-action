@@ -1,0 +1,44 @@
+# Meridian code-scan — a GitHub composite action (M-60).
+#
+# Runs entirely in the customer's CI: the checkout is crawled locally, the brain
+# calls Meridian's model proxy (so no Anthropic key is needed and the token
+# budget is enforced server-side), and only a ref-only artifact is posted back.
+#
+# For publishing this is extracted to its own repo (e.g. the-meridian-project/
+# scan-action) with cli.ts + its imports bundled to dist/scan.js (esbuild). The
+# runner has NO runtime deps beyond Node built-ins + fetch (the Anthropic types
+# are type-only), so the bundle is a single file.
+name: 'Meridian Code Scan'
+description: "Scan this repository and reconcile imported task status with Meridian."
+inputs:
+  meridian-url:
+    description: 'Base URL of the Meridian app (e.g. https://app.meridian.dev)'
+    required: true
+  scan-token:
+    description: 'Project-scoped Meridian scan token — store as a repository secret'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    # Optional: flag secrets so their files are redacted from the model's view.
+    # gitleaks findings → newline-separated repo-relative paths in SCAN_DENYLIST.
+    - name: Secret scan (redaction denylist)
+      shell: bash
+      continue-on-error: true
+      run: |
+        # Example (wire your gitleaks invocation here):
+        #   gitleaks detect --no-git -f json -r out.json || true
+        #   DENY=$(jq -r '.[].File' out.json | sort -u)
+        DENY="${DENY:-}"
+        { echo "SCAN_DENYLIST<<EOF"; echo "$DENY"; echo "EOF"; } >> "$GITHUB_ENV"
+
+    - name: Run Meridian scan
+      shell: bash
+      env:
+        MERIDIAN_URL: ${{ inputs.meridian-url }}
+        SCAN_TOKEN: ${{ inputs.scan-token }}
+      run: node "${{ github.action_path }}/dist/scan.js"
